@@ -616,6 +616,11 @@ impl TapLatch {
         TapAction::Pass
     }
 
+    /// A cancelled recording cannot be latched or stopped by a later press.
+    fn cancel(&mut self) {
+        *self = Self::default();
+    }
+
     /// How long until a tap's window closes, while one is open.
     fn time_left(&self, now: Instant) -> Option<Duration> {
         self.tap_deadline.map(|d| d.saturating_duration_since(now))
@@ -821,6 +826,11 @@ fn evdev_listener_loop(
                 if key == cancel && value == 1 {
                     // Cancel key pressed (ignore repeats and releases)
                     tracing::debug!("Cancel key pressed");
+                    if let Some(latch) = tap_latch.as_mut() {
+                        latch.cancel();
+                        // Ignore the matching key-up if cancelled mid-press.
+                        is_pressed = false;
+                    }
                     if tx.blocking_send(HotkeyEvent::Cancel).is_err() {
                         return Ok(()); // Channel closed
                     }
@@ -1427,6 +1437,36 @@ mod tests {
         assert_eq!(latch.press(t0), TapAction::Pass);
         assert_eq!(latch.release(t0 + Duration::from_secs(3)), TapAction::Pass);
         assert!(!latch.single_tap_expired(t0 + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn test_tap_latch_cancel_after_double_tap_allows_next_hold() {
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let mut latch = TapLatch::default();
+        assert_eq!(latch.press(t), TapAction::Pass);
+        assert_eq!(latch.release(ms(70)), TapAction::Swallow);
+        assert_eq!(latch.press(ms(140)), TapAction::Swallow);
+        assert_eq!(latch.release(ms(210)), TapAction::Swallow);
+
+        latch.cancel();
+
+        assert_eq!(latch.press(ms(800)), TapAction::Pass);
+        assert_eq!(latch.release(ms(1800)), TapAction::Pass);
+    }
+
+    #[test]
+    fn test_tap_latch_cancel_clears_pending_double_tap() {
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let mut latch = TapLatch::default();
+        assert_eq!(latch.press(t), TapAction::Pass);
+        assert_eq!(latch.release(ms(80)), TapAction::Swallow);
+
+        latch.cancel();
+
+        assert_eq!(latch.time_left(ms(120)), None);
+        assert_eq!(latch.press(ms(180)), TapAction::Pass);
     }
 
     /// #556: a device change while the hotkey is held must synthesize a
